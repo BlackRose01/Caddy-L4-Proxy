@@ -1,0 +1,203 @@
+name: caddy-l4-deploy
+
+on:
+  push:
+    tags:
+      - 'caddy-*-l4-*'
+
+env:
+  CADDY_L4_MODULE: github.com/mholt/caddy-l4
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  validate-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      caddy_version: ${{ steps.extract.outputs.caddy_version }}
+      l4_version: ${{ steps.extract.outputs.l4_version }}
+    steps:
+      - name: Validate tag and extract versions
+        id: extract
+        run: |
+          tag="${{ github.ref_name }}"
+          if ! echo "$tag" | grep -qE '^caddy-(v?[0-9]+\.[0-9]+\.[0-9]+|latest)-l4-(v?[0-9]+\.[0-9]+\.[0-9]+|latest)$'; then
+            echo "❌ Invalid tag: $tag"
+            echo "Expected format: caddy-X.Y.Z-l4-X.Y.Z (also vX.Y.Z or latest)"
+            exit 1
+          fi
+          caddy_version=$(echo "$tag" | sed -E 's/^caddy-//' | sed -E 's/-l4-.*$//')
+          l4_version=$(echo "$tag" | sed -E 's/^.*-l4-//')
+          echo "caddy_version=$caddy_version" >> $GITHUB_OUTPUT
+          echo "l4_version=$l4_version" >> $GITHUB_OUTPUT
+          echo "✅ Tag: $tag  →  caddy=$caddy_version  l4=$l4_version"
+
+  build-caddy-amd64:
+    runs-on: ubuntu-latest
+    needs: [validate-tag]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install xcaddy
+        run: |
+          go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+
+      - name: Build Caddy (amd64)
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+          CADDY_VERSION: ${{ needs.validate-tag.outputs.caddy_version }}
+          L4_VERSION: ${{ needs.validate-tag.outputs.l4_version }}
+        run: |
+          BUILD_VER=$([ "$CADDY_VERSION" != "latest" ] && echo "$CADDY_VERSION" || echo "")
+          L4_REF=$([ "$L4_VERSION" != "latest" ] && echo "${{ env.CADDY_L4_MODULE }}@${L4_VERSION}" || echo "${{ env.CADDY_L4_MODULE }}")
+          xcaddy build ${BUILD_VER} --with "${L4_REF}" --output caddy-amd64
+
+      - name: Validate binary
+        run: |
+          file caddy-amd64 | grep -q "x86-64" || { echo "❌ Wrong architecture"; exit 1; }
+          echo "✅ Binary OK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caddy-amd64
+          path: caddy-amd64
+
+  build-caddy-arm64:
+    runs-on: ubuntu-latest
+    needs: [validate-tag]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install xcaddy
+        run: |
+          go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+
+      - name: Build Caddy (arm64)
+        env:
+          GOOS: linux
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+          CADDY_VERSION: ${{ needs.validate-tag.outputs.caddy_version }}
+          L4_VERSION: ${{ needs.validate-tag.outputs.l4_version }}
+        run: |
+          BUILD_VER=$([ "$CADDY_VERSION" != "latest" ] && echo "$CADDY_VERSION" || echo "")
+          L4_REF=$([ "$L4_VERSION" != "latest" ] && echo "${{ env.CADDY_L4_MODULE }}@${L4_VERSION}" || echo "${{ env.CADDY_L4_MODULE }}")
+          xcaddy build ${BUILD_VER} --with "${L4_REF}" --output caddy-arm64
+
+      - name: Validate binary
+        run: |
+          file caddy-arm64 | grep -q "aarch64" || { echo "❌ Wrong architecture"; exit 1; }
+          echo "✅ Binary OK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caddy-arm64
+          path: caddy-arm64
+
+  build-and-push-image:
+    runs-on: ubuntu-latest
+    needs: [validate-tag]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            ARG_CADDY_L4_MODULE=${{ env.CADDY_L4_MODULE }}
+            ARG_CADDY_VERSION=${{ needs.validate-tag.outputs.caddy_version }}
+            ARG_L4_VERSION=${{ needs.validate-tag.outputs.l4_version }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/caddy-l4:${{ needs.validate-tag.outputs.caddy_version }}-${{ needs.validate-tag.outputs.l4_version }}
+            ghcr.io/${{ github.repository_owner }}/caddy-l4:latest
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [build-caddy-amd64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: caddy-amd64
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.VPS2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.VPS2_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Upload binary
+        run: |
+          chmod +x caddy-amd64
+          scp -i ~/.ssh/deploy_key \
+            caddy-amd64 \
+            ${{ secrets.VPS2_USER }}@${{ secrets.VPS2_HOST }}:/tmp/caddy_new
+
+      - name: Upload caddy.service
+        run: |
+          scp -i ~/.ssh/deploy_key \
+            caddy.service \
+            ${{ secrets.VPS2_USER }}@${{ secrets.VPS2_HOST }}:/tmp/caddy.service
+
+      - name: Deploy & restart
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            ${{ secrets.VPS2_USER }}@${{ secrets.VPS2_HOST }} bash << 'REMOTE'
+          set -euo pipefail
+
+          echo "→ Install Binary"
+          sudo mv /tmp/caddy_new /opt/caddy/caddy
+          sudo chmod +x /opt/caddy/caddy
+          /opt/caddy/caddy version
+
+          echo "→ Install Service"
+          sudo mv /tmp/caddy.service /etc/systemd/system/caddy.service
+          sudo systemctl daemon-reload
+
+          echo "→ Restart Service"
+          sudo systemctl restart caddy
+          sleep 2
+
+          if sudo systemctl is-active --quiet caddy; then
+            echo "✅ Caddy works"
+          else
+            sudo journalctl -u caddy -n 20 --no-pager
+            exit 1
+          fi
+          REMOTE
+
+      - name: Cleanup
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
