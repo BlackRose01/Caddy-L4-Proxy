@@ -138,8 +138,8 @@ jobs:
             ARG_CADDY_VERSION=${{ needs.validate-tag.outputs.caddy_version }}
             ARG_L4_VERSION=${{ needs.validate-tag.outputs.l4_version }}
           tags: |
-            ghcr.io/${{ github.repository_owner }}/caddy-l4:${{ needs.validate-tag.outputs.caddy_version }}-${{ needs.validate-tag.outputs.l4_version }}
-            ghcr.io/${{ github.repository_owner }}/caddy-l4:latest
+            docker.io/blackrose01/caddy-l4:${{ needs.validate-tag.outputs.caddy_version }}-${{ needs.validate-tag.outputs.l4_version }}
+            docker.io/blackrose01/caddy-l4:latest
 
   deploy:
     runs-on: ubuntu-latest
